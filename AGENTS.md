@@ -8,11 +8,18 @@ SEGS detections on an image, YOLO-demo style; **SEGS Set Crop Size** —
 refits each segment's crop region to an absolute target size (exact
 W×H or aspect-scaled to the target's longer side, rounded up to a
 multiple, bbox always contained, cropped mask re-cut/zero-padded);
-**SEGS Label Filter** — assigns per-order labels onto the SEG
-namedtuples and splits SEGS into filtered/remaining by a 1-based
-numeric filter (`1-5, 8`, quoted labels `'face'`, empty = nothing
-selected; engine
-`core/segs_label_filter.py`: parser, split, per-segment preview
+**SEGS Label Filter** — assigns labels onto the SEG namedtuples from
+`|label: segments|` tags (the Prompt Annotate tag syntax with a 1-based
+segment list in place of the text, e.g. `|scene:1-3|` / `|hand:4,5|`;
+a segment may carry several labels — a tag may list several and a
+segment may sit under several tags — comma-joined in tag order on
+`label`, read back with `split_seg_labels`; the segment list reuses
+the filter grammar and its leniency; malformed tags and text outside
+tags — including the former positional comma-separated list — raise
+`ValueError`) and splits SEGS into filtered/remaining by a 1-based
+numeric filter (`1-5, 8`, quoted labels `'face'` selecting every
+segment carrying that label, empty = nothing selected; engine
+`core/segs_label_filter.py`: parsers, split, per-segment preview
 builder); the
 `nodes/segs_label_filter.py` OUTPUT_NODE previews one image per
 segment, SEGSPreview-style (SEG cropped_image or input-image crop from
@@ -21,10 +28,18 @@ fixed 0.25 floor, fixed 0.6 darkening for non-passing, the segment
 label plate at the top-left and the 1-based number plate at the
 bottom-right of each preview (one fixed font size, explicit
 `font_size`, no bbox rectangles — via `draw_corner_caption` in
-`core/detection_renderer.py`); and
+`core/detection_renderer.py`; temp PNGs under the ComfyUI temp
+directory, never the temp root — one fresh numbered run folder per
+execution, `Lukutar/segs_labels_00001/`, `segs_labels_00002/`, …,
+named by `next_run_folder` in the engine, written by
+`_save_temp_previews(frames, base, png_info)` in
+`nodes/segs_label_filter.py`, which Detailer (Bundle) reuses under its
+own base name); and
 the prompt
 annotation set — **Prompt Annotate** (inline `|label: text|` markup in
-one prompt, outputs ANNOTATIONS + clean STRING), **Annotations to
+one prompt, outputs ANNOTATIONS + clean STRING; in the clean prompt two
+tags that touch — nothing but whitespace between them — are
+comma-separated), **Annotations to
 Wildcard (LAB)** (converts ANNOTATIONS to Impact Pack `[LAB]`
 wildcard text), **Annotation Segment** (extracts one label's text),
 **Annotation Labels** (labels as one comma-separated string),
@@ -97,13 +112,56 @@ The checkpoint-bundle set — `nodes/checkpoint_bundle.py` in categories
 	A1111), engines `core/weighted_prompt.py` (torch-free BNK-style token
 	normalization) + `core/generation_info.py` (LUKUTAR_INFO primitives,
 	A1111-compatible keys); thread the custom `LUKUTAR_BUNDLE`
-	(model/clip/vae/pos_cond/neg_cond/latent/img) and `LUKUTAR_INFO`
+	(model/clip/vae/pos_cond/neg_cond/latent/img, plus the loader's
+	optional `token_normalization`/`weight_interpretation` —
+	`BUNDLE_OPTIONAL_KEYS`) and `LUKUTAR_INFO`
 	(ordered `dict[str, str]`) entities through the graph;
 	`web/js/lora_list.js` and `web/js/info_pack.js` hide unclaimed
 	`lora_N`/`key_N` slots (one free trailing pair); KSampler (Bundle) is
 	an OUTPUT_NODE that pushes the decoded first frame through the preview
 	channel (replaces the noise frame — fixes the v1 grey-preview and the
 	v2 duplicate-image display) and deliberately drops `executed` ui.images.
+**Detailer (Bundle)** — `nodes/segs_detailer.py` (`Lukutar/Bundle`,
+	OUTPUT_NODE, one `image` output) regenerates Impact Pack SEGS segments
+	on an IMAGE with a bundle: inputs `image`/`segs`/`bundle`, the KSampler
+	(Bundle) sampler parameters and the inpaint parameters `resize_size`,
+	`resize_side`, `upscale_method`, `blur`, `blur_direction`, `cycle`,
+	plus optional `annotations` (ANNOTATIONS) and `upscale_model`
+	(UPSCALE_MODEL); engine `core/segs_detailer.py` (torch-free:
+	`crop_scale` — the chosen crop side to `resize_size`, never below 1;
+	`cycle_scales` — linear growth to the target; `scaled_size` /
+	`cycle_sizes` — rounded up to the VAE multiple; `model_prefactor` —
+	enlarge only as far as an upscale model needs; `feather_mask` — OpenCV
+	Gaussian whose 5..95% band is exactly `blur` pixels wide, placed by
+	`center`/`inward`/`outward` on, inside or outside the mask border).
+	A segment's positive prompt is `prompt_for_labels(annotated, labels)`
+	(its labels' spans plus the unmarked text in prompt order,
+	`core/prompt_annotator.py`; a label set carrying `all` takes the
+	whole clean prompt) encoded with the bundle's CLIP and engine
+	options, once per distinct label set; the negative is always the
+	bundle's; unlabeled segments or no annotations → the bundle's
+	`pos_cond`; labels and prompt are logged per segment at INFO. Crops
+	come from the working canvas (overlaps see earlier results); the mask
+	is `cropped_mask` resized to the crop; `blur` is measured in pixels of
+	the INPUT image and scaled by the working growth for the latent
+	`noise_mask`; the result is scaled back, clipped and blended with the
+	same soft edge. An upscale model runs through ComfyUI's own
+	ImageUpscaleWithModel (looked up in `NODE_CLASS_MAPPINGS`, then the
+	legacy module attribute, then `comfy_extras.nodes_upscale_model`);
+	decoder and model outputs are `.detach()`ed (outside
+	`torch.inference_mode()` they carry a grad history that breaks the
+	numpy-backed lanczos). Preview = the refined segments, not the whole
+	image: live latent previews while sampling; then every refined
+	segment's crop region of the finished frame is saved by the label
+	filter's `_save_temp_previews` under the base `segs_detailer` (fresh
+	run folder `Lukutar/segs_detailer_00001/`, prompt/workflow metadata)
+	and emitted as `ui.images`, and all crops laid out by `contact_sheet`
+	(torch-free, `core/segs_detailer.py`: native pixel size, row by
+	row, roughly square) replace the last latent frame through `_push_preview`
+	(the Vue frontend shows a live preview frame in preference to
+	executed outputs); with nothing refined the whole image plays both
+	parts like KSampler (Bundle); `web/js/ksampler_bundle.js` serves both
+	nodes.
 The nodes' behavioral contract (inputs, batch semantics, auto-tune,
 progress reporting, markup grammar) is specified in `README.md`; keep
 the README in sync with any behavior change.
@@ -148,7 +206,7 @@ for image nodes, `Lukutar/Prompt` for the prompt-annotation nodes,
 `Lukutar/Variables` for the variable pair, `Lukutar/Metadata` for the
 metadata trio, `Lukutar/Groups` for the Group Switch, `Lukutar/Seeds`
 for seed-related nodes, `Lukutar/Bundle` for the checkpoint-bundle
-pipeline nodes (Load Checkpoint, LoRA List, KSampler, Bundle
+pipeline nodes (Load Checkpoint, LoRA List, KSampler, Detailer, Bundle
 Pack/Unpack) and `Lukutar/Info` for the info-utility nodes (Info
 Pack/Unpack, Info to A1111).
 

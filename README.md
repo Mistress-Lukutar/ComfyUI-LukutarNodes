@@ -16,9 +16,9 @@ anywhere) and thin tensor-conversion helpers under `utils/`.
   (`Lukutar/Image`).
 - **SEGS Set Crop Size** — refit Impact Pack SEGS crop regions to an
   absolute target size, e.g. 512×512 (`Lukutar/Image`).
-- **SEGS Label Filter** — assigns per-segment labels by order and splits
-  SEGS into filtered/remaining by a 1-based index filter, with one
-  SEGSPreview-style preview image per segment (`Lukutar/Image`).
+- **SEGS Label Filter** — assigns per-segment labels via `|label: 1-3, 5|`
+  tags and splits SEGS into filtered/remaining by a 1-based index filter,
+  with one SEGSPreview-style preview image per segment (`Lukutar/Image`).
 - **Prompt Annotate** — inline `|label: text|` region markup in one
   prompt (`Lukutar/Prompt`).
 - **Annotations to Wildcard (LAB)** — annotations → Impact Pack `[LAB]`
@@ -85,6 +85,11 @@ anywhere) and thin tensor-conversion helpers under `utils/`.
   the noise preview; the result is saved to temp so it can be
   opened/copied/saved from the node's right-click menu
   (`Lukutar/Bundle`).
+- **Detailer (Bundle)** — regenerate Impact Pack SEGS segments on an
+  image with the bundle: per-label prompts from a Prompt Annotate
+  annotation, crops upscaled by a resize method or an upscale model, a
+  feathered inpaint mask and optional size-growing cycles; the refined
+  segments are the node's preview (`Lukutar/Bundle`).
 - **Info to A1111 Parameters** — convert the info entity into the
   A1111 `parameters` metadata block, filtering out pack-only fields and
   normalising values to the official A1111 infotext format
@@ -293,14 +298,44 @@ based on a numeric index filter (`Lukutar/Image`).
 
 Sits between a detector (e.g. `SEGM Detector (SEGS)`) and the rest of
 the graph when you need to tell segments apart and route a subset onward.
-Labels are entered as a comma/newline-separated list — the Nth label is
-assigned to the Nth segment, e.g. ``bg,body,body,bg,body,hand``.
+Labels are assigned with the Prompt Annotate tag syntax, the prompt text
+replaced by a list of segment numbers:
 
-**Labels.** Each label is written onto the segment's `label` field (SEG
-namedtuple `_replace`), so it travels downstream to nodes that read it.
-Missing labels → empty string; extra labels are ignored; empty entries
-are valid positional slots (`bg,,body`); inner spaces preserved (per-label
-trim). Empty input clears nothing — every segment simply gets `""`.
+```
+|scene:1-3|
+|hand:4,5|
+```
+
+**Labels.** The labels are written onto the segment's `label` field (SEG
+namedtuple `_replace`), so they travel downstream to the nodes that read
+them — Detailer (Bundle) builds each segment's prompt from them. A tag
+is ``|label: segments|``: one or several labels (letters, digits, `_` —
+the Prompt Annotate charset; several are comma-separated, as there) and
+the 1-based numbers of the segments they apply to, written exactly like
+the filter (`4,5`, `1-3`; spaces or commas between them). A segment
+listed under several tags — or under one multi-label tag — carries all
+of their labels, comma-joined in tag order: ``|scene:1-3|`` +
+``|hand:2,3|``, like ``|scene,hand:2|``, gives segment 2 the label
+`scene,hand`. Tags go on one line or several; only whitespace and
+commas may stand between them. Segments not listed under any tag get an
+empty label — the detector's own label is replaced. A label may be
+spread over several tags (``|face:1|`` / ``|face:5|``).
+
+Impact Pack's own Detailer (SEGS) matches a segment's whole label
+against the `[label]` lines of an `Annotations to Wildcard (LAB)`
+wildcard, so it reads single-label segments only; Detailer (Bundle)
+reads every label of a segment. A segment labelled `all` gets the
+whole prompt from Detailer (Bundle).
+
+**Index leniency.** Segment lists follow the filter's handling of bad
+input: numbers outside 1..count are skipped with a warning, ranges are
+clamped, invalid tokens are skipped with a warning.
+
+**Errors.** The node fails, naming the tag's position in the text, on
+malformed markup: an unclosed tag, a tag without ``:`` or without a
+segment list, an invalid label, or text outside tags (a plain
+comma-separated label list — the syntax this node used before — is
+reported this way).
 
 **Numbering.** 1-based, counted over the FULL input list; the preview
 captions show ``N: label`` (or just ``N`` for unlabeled segments), and the
@@ -309,7 +344,9 @@ same numbers are used by the filter. Filtering never reorders segments.
 **Filter grammar.** Comma/whitespace-separated tokens: single numbers
 (`3`), inclusive ranges (`1-5`; reversed `5-2` works), and quoted
 labels (`'face'` or `"bg"` — matched exactly, case-sensitive, against
-the assigned labels; quotes may contain spaces and commas), mixed in
+the labels of each segment: a multi-label segment is selected by any of
+them, and `''` selects the unlabeled segments; quotes may contain
+spaces and commas), mixed in
 any order, e.g. `"1,3,'face', 10"`. Numbers outside 1..count are
 skipped with a warning, ranges are clamped, invalid tokens are skipped
 with a warning. An empty filter selects nothing — every segment goes
@@ -319,8 +356,8 @@ same.
 **Darkening.** Segments that do not pass the filter have their whole
 preview darkened to 40% brightness (fixed factor 0.6, not configurable)
 and get a dark gray caption plate; passing segments keep normal
-brightness and stable per-label caption colors from the built-in palette
-(same label = same color).
+brightness and stable caption colors from the built-in palette (same
+first label = same color; the plate lists all the labels).
 
 **Preview.** `OUTPUT_NODE` — one preview image per segment, SEGSPreview
 style: the segment's `cropped_image` when the detector provided one,
@@ -331,7 +368,10 @@ bbox rectangle is drawn — each preview carries the segment label as a
 caption plate in its top-left corner and its 1-based number as a plate
 in the bottom-right corner; both use one fixed font size (every segment
 gets the same font), set by `font_size`. The images are shown
-inside the node (temp PNGs, prefix `tmp_segs_labels_`).
+inside the node. They are saved as temp PNGs under the ComfyUI temp
+directory — never in its root — in a folder of their own per execution:
+`Lukutar/segs_labels_00001/tmp_segs_labels_00001.png`, then
+`segs_labels_00002/`, …, so previews of different runs never mix.
 Segments without a usable crop produce no preview. A preview failure
 never fails execution (the SEGS outputs are still produced).
 
@@ -348,7 +388,7 @@ fully opaque.
 |------|------|---------|-------------|
 | image | IMAGE | — | Image the SEGS were detected on; the crop source for segments without `cropped_image`. |
 | segs | SEGS | — | Segments from an Impact Pack detector (e.g. SEGM Detector (SEGS)). |
-| labels | STRING | "" | Comma/newline-separated label per segment, in order; empty entries are valid positional slots. |
+| labels | STRING | "" | `\|label: segments\|` tags, e.g. `\|scene:1-3\|` and `\|hand:4,5\|` on separate lines; a tag may list several labels and a segment may carry several; segment lists use the filter grammar. |
 | filter | STRING | "" | 1-based index filter like `"1,2,3,4"`, `"1-5, 8"` or `"1,3,'face', 10"` (quoted tokens match assigned labels exactly); an empty filter selects nothing. |
 | font_size | FLOAT | 0.5 | Caption font size (OpenCV font scale). |
 
@@ -388,6 +428,11 @@ masterpiece, |body:1girl, thin|, |face:blue eyes, smirk|, |body,hair:red hair|, 
 - The `clean_prompt` output strips all markup:
   `masterpiece, 1girl, thin, blue eyes, smirk, red hair, stands,
   outdoors, park` — feed it to the base generation.
+- Two tags that touch — only whitespace (or nothing at all) between
+  them — are separated by a comma in the clean prompt:
+  `|face:blue eyes| |hand:gloves|` gives `blue eyes, gloves`, so the
+  groups do not merge into one phrase once the markup is gone. A tag
+  and the text around it keep the separator you typed.
 - The `raw` output returns the exact text-field contents, including all
   markup and whitespace, without cleanup or normalization.
 - Empty tags (`|face:|`) are dropped with their dangling separators.
@@ -827,7 +872,9 @@ two entities:
 - **bundle** (new socket type **LUKUTAR_BUNDLE**) — a dict carrying
   `model`, `clip`, `vae`, `pos_cond`, `neg_cond`, `latent` and `img`
   (initially `None`); consumed by the KSampler (Bundle) and re-emitted
-  by it.
+  by it. It also stores the loader's `token_normalization` and
+  `weight_interpretation`, so Detailer (Bundle) encodes the per-segment
+  prompts exactly like the base ones.
 - **info** (new socket type **LUKUTAR_INFO**) — an ordered
   `dict[str, str]` describing every parameter for later A1111 metadata
   conversion (see "Info entity" below).
@@ -983,6 +1030,143 @@ re-emits the bundle plus the info entity (`Lukutar/Bundle`).
 `Seed`, `Steps`, `CFG scale`, `Sampler`, `Schedule type`,
 `Denoising strength`, `VAE decode` (`enabled`/`disabled`) — appended to
 a copy of the input info; the input mapping is never mutated.
+
+### Detailer (Bundle)
+
+Regenerates [Impact Pack](https://github.com/ltdrdata/ComfyUI-Impact-Pack)
+SEGS segments on an image with a checkpoint bundle (`Lukutar/Bundle`) —
+the pack's counterpart of Impact Pack's Detailer (SEGS), written for the
+bundle instead of separate model/VAE/conditioning sockets. Every segment
+is cropped out of the image, brought up to `resize_size`, repainted by
+the bundle's model inside a feathered copy of its mask and blended back;
+the node outputs the detailed image and previews the refined segments
+instead of the whole image.
+
+#### Inputs / Outputs
+
+| Direction | Name | Type | Description |
+|-----------|------|------|-------------|
+| input | image | IMAGE | Image the segments were detected on; every frame of the batch is detailed with the same segments. |
+| input | segs | SEGS | Segments, usually from SEGS Label Filter — their labels drive the prompts. |
+| input | bundle | LUKUTAR_BUNDLE | Bundle from Load Checkpoint (Bundle) or KSampler (Bundle): model, VAE, CLIP and the negative prompt. |
+| input (optional) | annotations | ANNOTATIONS | Prompt Annotate output; the per-segment prompts are built from it. |
+| input (optional) | upscale_model | UPSCALE_MODEL | Load Upscale Model output; upscales the crops instead of `upscale_method`. |
+| output | image | IMAGE | The detailed image, same shape as `image`. |
+
+#### Parameters
+
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| seed | INT | 0 | Base noise seed, with the standard `control_after_generate` behavior; every pass derives its own seed. |
+| steps | INT | 20 | Denoising step count of one pass. |
+| cfg | FLOAT | 7.0 | Classifier-free guidance scale (0–100). |
+| sampler_name | COMBO | — | ComfyUI sampler list. |
+| scheduler | COMBO | — | ComfyUI scheduler list. |
+| denoise | FLOAT | 0.5 | Denoise strength of every pass; lower values keep more of the upscaled original. |
+| resize_size | INT | 1024 | Length the chosen side of each segment crop is brought up to. |
+| resize_side | COMBO | max side | Which side of the crop `resize_size` refers to: `min side` or `max side`. |
+| upscale_method | COMBO | lanczos | Resampling of the resize steps — the list of the core Upscale Image node: `nearest-exact`, `bilinear`, `area`, `bicubic`, `lanczos`. |
+| blur | FLOAT | 8 | Width, in pixels of the input image, of the soft edge where the regenerated segment fades into the original. 0 = hard edge. |
+| blur_direction | COMBO | center | Where the soft edge lies relative to the segment border: `center`, `inward` or `outward`. |
+| cycle | INT | 1 | How many times each segment is regenerated; above 1 its working size grows linearly to the `resize_size` target. |
+
+#### Prompts
+
+With `annotations` connected, a segment's positive prompt is built from
+its labels: every annotated part carrying one of them, plus all the
+unlabelled text, in their original order. For
+``masterpiece, |body:1girl, thin|, |face:blue eyes, smirk|, |body,hair:red hair|, outdoors``
+a `face` segment gets `masterpiece, blue eyes, smirk, outdoors`, and a
+segment with two labels (SEGS Label Filter may assign several) gets
+their parts — `body,hair` gives `masterpiece, 1girl, thin, red hair,
+outdoors`. The prompt is encoded with the bundle's CLIP and the loader's
+prompt-engine options, once per distinct label set. Every segment's
+labels and prompt are written to the console for debugging; a label
+with no content in the annotation is reported with a warning and the
+segment gets the unlabelled text only.
+
+- Without `annotations`, and for an unlabeled segment, the bundle's own
+  positive conditioning is used.
+- A segment carrying the label `all` — alone or next to other labels
+  (``|all:3|`` in SEGS Label Filter) — gets the whole prompt: every
+  annotated part plus the unlabelled text.
+- The negative prompt is always the bundle's.
+- A bundle whose `clip` is empty cannot encode per-label prompts: the
+  node fails with a message when `annotations` meet a labelled segment.
+
+#### Sizes
+
+- `resize_size` is the length the chosen side of the crop is brought up
+  to. A crop already at or past it keeps its own resolution — nothing
+  is scaled down. Working sizes are rounded up to multiples of the VAE
+  compression (8), so encode and decode keep exact sizes.
+- Without an upscale model the crop is resampled with `upscale_method`.
+- With an upscale model the crop is first enlarged with `upscale_method`
+  only as far as needed for the model's own factor to reach the target
+  (`target / model scale`), then upscaled by the model through ComfyUI's
+  own Upscale Image (using Model) node, and finally fitted to the exact
+  target size. A crop already large enough goes to the model as it is.
+- `cycle` above 1 regenerates the segment that many times while its
+  working size grows linearly from the crop's own to the target — step
+  *k* of *N* runs at ``1 + (scale - 1) · k / N``, the linear schedule of
+  Iterative Upscale (Image)'s `simple` step mode. Each step's result is
+  the next step's input; the last one is scaled back to the crop and
+  blended.
+
+#### Mask
+
+`blur` is the width of the soft edge in pixels **of the input image**;
+it softens the sampling noise (the latent `noise_mask`) and the final
+blend alike, so the regenerated segment fades into the original instead
+of meeting it at a seam.
+
+- `center` — the soft edge straddles the segment border: the mask grows
+  as much as it shrinks (a plain blur, half value right on the border).
+- `outward` — entirely outside: the mask keeps its whole area and fades
+  out beyond it, filling more space.
+- `inward` — entirely inside: the mask fades out before its border,
+  shrinking.
+
+Segments without a usable crop or mask, with an empty mask, or whose
+mask the inward blur erases entirely are skipped with a log line.
+Outside the (blurred) masks the image is left untouched.
+
+#### Batch behaviour
+
+- SEGS describe a single image: every frame of the batch is detailed
+  with the same segments, each frame with its own derived seeds.
+- Segment coordinates and masks are rescaled proportionally when the
+  SEGS and image resolutions differ. An alpha channel, if any, passes
+  through untouched.
+- Overlapping segments are processed in order: each one crops from the
+  image as left by the previous ones.
+
+#### Preview behaviour
+
+The node previews the **refined segments**, not the whole image:
+
+- While sampling, live latent previews of every pass run on one
+  progress bar — the same stream as in KSampler (Bundle).
+- Afterwards every refined segment's crop region — the finished frame
+  after inpainting, at its own pixel size — is saved as a temp PNG with
+  the `prompt`/`workflow` metadata, in a fresh run folder per execution
+  under the ComfyUI temp directory:
+  `Lukutar/segs_detailer_00001/tmp_segs_detailer_00001.png`,
+  `segs_detailer_00002/`, …, numbered in processing order (frame by
+  frame, then segment by segment). They are emitted as `ui.images`, so
+  the node's context menu (Open / Copy / Save Image) works on them.
+- All of the crops, laid out side by side on one sheet at their own
+  pixel size (row by row, as roughly square as their proportions
+  allow), replace the last latent frame on the node — the Vue frontend
+  shows a live preview frame in preference to executed outputs, so the
+  sheet travels through the preview channel. A single segment is the
+  sheet as it is.
+- When nothing was refined (no segments, or all skipped), the whole
+  unchanged image plays both parts, the way KSampler (Bundle) shows it.
+
+`web/js/ksampler_bundle.js` serves this node like KSampler (Bundle): it
+keeps the v2 output section hidden (the sheet already shows the same
+crops) and fills `node.imgs` with the per-segment files.
 
 ### Info to A1111 Parameters
 
