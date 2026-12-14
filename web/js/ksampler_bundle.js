@@ -1,16 +1,19 @@
 /**
  * File:   ksampler_bundle.js
- * Brief:  KSampler (Bundle) — make the decoded result copyable without
- *         duplicating the preview picture.
+ * Brief:  KSampler (Bundle) and Detailer (Bundle) — make the temp
+ *         previews copyable without duplicating the preview picture.
  * Author: Mistress-Lukutar
- * Date:   2026-11-04
- * Version: v0.1.0
+ * Date:   2026-12-14
+ * Version: v0.3.0
  *
- * The node displays its result through the binary preview channel:
- * the final decoded frame replaces the last latent noise frame on the
- * node.  The backend additionally saves every decoded frame as a temp
- * PNG and emits it as the "executed" output ui.  This extension makes
- * that output useful without showing it twice:
+ * Both nodes display their result through the binary preview channel:
+ * a finished picture replaces the last latent noise frame on the node
+ * (KSampler (Bundle): the decoded frame; Detailer (Bundle): a sheet of
+ * the refined segments).  The backend additionally saves temp PNGs and
+ * emits them as the "executed" output ui — every decoded frame for
+ * KSampler (Bundle), one crop per refined segment for Detailer
+ * (Bundle).  This extension makes that output useful without showing
+ * the same picture twice:
  *
  * - `node.hideOutputImages = true` keeps the v2 output section hidden.
  *   The v2 output display prefers live preview frames over executed
@@ -32,7 +35,8 @@ import { api } from "../../../scripts/api.js";
 
 console.info("[LukutarNodes.KSamplerBundle] extension loaded");
 
-const NODE_NAME = "BundleKSampler";
+/** Nodes that show their finished image through the preview channel. */
+const NODE_NAMES = new Set(["BundleKSampler", "BundleDetailer"]);
 
 /** Build the /view URL for an executed image reference. */
 function viewUrl(image) {
@@ -46,7 +50,7 @@ function viewUrl(image) {
 app.registerExtension({
   name: "Lukutar.BundleKSampler",
   beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== NODE_NAME) return;
+    if (!NODE_NAMES.has(nodeData.name)) return;
 
     const originalNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {

@@ -44,6 +44,7 @@ from .prompt_annotate import (
 from .save_image import SaveImageNode
 from .save_image_jxl import SaveImageJxlNode
 from .seed_history import SeedHistoryNode
+from .segs_detailer import BundleDetailerNode
 from .segs_label_filter import SegsLabelFilterNode
 from .segs_overlay import SegsOverlayNode
 from .segs_set_crop_size import SegsSetCropSizeNode
@@ -69,6 +70,7 @@ NODE_CLASS_MAPPINGS: dict[str, type] = {
     "CheckpointBundleLoader": CheckpointBundleLoaderNode,
     "LoraList": LoraListNode,
     "BundleKSampler": BundleKSamplerNode,
+    "BundleDetailer": BundleDetailerNode,
     "InfoToA1111": InfoToA1111Node,
     "InfoUnpack": InfoUnpackNode,
     "InfoPack": InfoPackNode,
@@ -106,6 +108,7 @@ NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {
     "CheckpointBundleLoader": "Load Checkpoint (Bundle)",
     "LoraList": "LoRA List",
     "BundleKSampler": "KSampler (Bundle)",
+    "BundleDetailer": "Detailer (Bundle)",
     "InfoToA1111": "Info to A1111 Parameters",
     "InfoUnpack": "Info Unpack",
     "InfoPack": "Info Pack",
@@ -157,6 +160,7 @@ __all__ = [
     "InfoPackNode",
     "InfoToA1111Node",
     "InfoUnpackNode",
+    "BundleDetailerNode",
     "BundleKSamplerNode",
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",

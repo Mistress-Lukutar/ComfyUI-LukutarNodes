@@ -10,7 +10,10 @@ The bundle set threads two custom entities through the graph:
 
 * ``LUKUTAR_BUNDLE`` — a dict carrying ``model``/``clip``/``vae``/
   ``pos_cond``/``neg_cond``/``latent``/``img``; produced by the loader,
-  consumed and re-emitted by the sampler.
+  consumed and re-emitted by the sampler.  The loader also stores the
+  prompt-engine options its prompts were encoded with, so nodes that
+  encode further prompts with the bundle's CLIP (Detailer (Bundle))
+  match the base encoding.
 * ``LUKUTAR_INFO`` — an insertion-ordered ``dict[str, str]`` describing
   every generation parameter (A1111-compatible keys), produced by the
   loader, extended by the sampler, converted to A1111 metadata later.
@@ -128,6 +131,21 @@ BUNDLE_KEYS: tuple[str, ...] = (
     "neg_cond",
     "latent",
     "img",
+)
+
+#: Optional bundle members: the prompt-engine options the loader's
+#: prompts were encoded with.  Nodes that encode further prompts with
+#: the bundle's CLIP (Detailer (Bundle)) read them, so those prompts
+#: come out like the base ones; a bundle packed from standard sockets
+#: carries none.
+BUNDLE_TOKEN_NORM_KEY: str = "token_normalization"
+
+#: Optional bundle member: the loader's weight interpretation.
+BUNDLE_WEIGHT_INTERP_KEY: str = "weight_interpretation"
+
+BUNDLE_OPTIONAL_KEYS: tuple[str, ...] = (
+    BUNDLE_TOKEN_NORM_KEY,
+    BUNDLE_WEIGHT_INTERP_KEY,
 )
 
 #: Maximum number of LoRA slots on the LoRA List node.
@@ -1035,6 +1053,10 @@ class CheckpointBundleLoaderNode:
             "neg_cond": neg_cond,
             "latent": latent_dict,
             "img": None,
+            # Prompt-engine options, for nodes that encode more
+            # prompts with this bundle's CLIP (Detailer (Bundle)).
+            BUNDLE_TOKEN_NORM_KEY: token_normalization,
+            BUNDLE_WEIGHT_INTERP_KEY: weight_interpretation,
         }
         return (bundle, info)
 
@@ -1568,13 +1590,37 @@ def save_temp_previews(
     return results
 
 
-def _push_final_preview(pbar: Any, images: Any) -> None:
-    '''Send the decoded image as the final binary preview frame.
+def _push_preview(pbar: Any, pil_image: Any, owner: str) -> None:
+    '''Send one picture as the final binary preview frame.
 
     Goes through the same global progress hook the latent previews
     use, so the frontend replaces the last noise frame with the
-    decoded image (works in both the Vue and the legacy canvas
-    renderers).  Never raises: preview failures are logged only.
+    picture (works in both the Vue and the legacy canvas renderers).
+    Never raises: preview failures are logged only.
+
+    Args:
+        pbar: The sampler's ``comfy.utils.ProgressBar`` (drives the
+            global hook).
+        pil_image: The picture to show, as a PIL image.
+        owner: Node name prefix for the log message of a failure.
+    '''
+    if pbar is None or latent_preview is None:
+        return
+    try:
+        pbar.update_absolute(
+            pbar.total,
+            pbar.total,
+            ("JPEG", pil_image, latent_preview.MAX_PREVIEW_RESOLUTION),
+        )
+    except Exception:  # noqa: BLE001 - preview must not kill sampling
+        logger.exception("%s: final preview push failed", owner)
+
+
+def _push_final_preview(pbar: Any, images: Any) -> None:
+    '''Send the decoded image as the final binary preview frame.
+
+    The first frame of `images` goes through :func:`_push_preview`;
+    never raises: preview failures are logged only.
 
     Args:
         pbar: The sampler's ``comfy.utils.ProgressBar`` (drives the
@@ -1586,13 +1632,10 @@ def _push_final_preview(pbar: Any, images: Any) -> None:
     try:
         frame = 255.0 * images[0].cpu().numpy()
         pil_image = Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8))
-        pbar.update_absolute(
-            pbar.total,
-            pbar.total,
-            ("JPEG", pil_image, latent_preview.MAX_PREVIEW_RESOLUTION),
-        )
     except Exception:  # noqa: BLE001 - preview must not kill sampling
         logger.exception("KSampler (Bundle): final preview push failed")
+        return
+    _push_preview(pbar, pil_image, "KSampler (Bundle)")
 
 
 def comfy_utils_load_torch_file(path: str) -> tuple[Any, Any]:
@@ -1768,7 +1811,10 @@ class CheckpointBundlePackNode:
 
 __all__ = [
     "BUNDLE_KEYS",
+    "BUNDLE_OPTIONAL_KEYS",
+    "BUNDLE_TOKEN_NORM_KEY",
     "BUNDLE_TYPE",
+    "BUNDLE_WEIGHT_INTERP_KEY",
     "LORA_LIST_TYPE",
     "MAX_LORA_SLOTS",
     "CheckpointBundlePackNode",

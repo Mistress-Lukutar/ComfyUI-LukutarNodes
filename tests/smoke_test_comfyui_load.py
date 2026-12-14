@@ -20,6 +20,7 @@ import json
 import os  # noqa: F401 - used in A1111ModelInfo section below
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import numpy as np
@@ -659,7 +660,10 @@ def main() -> None:
 
     segs = _fake_segs(count=6)
     res = node.run(
-        image, segs, labels="bg,body,body,bg,body,hand", filter="1-3, 5"
+        image,
+        segs,
+        labels="|bg: 1, 4|\n|body: 2, 3, 5|\n|hand: 6|",
+        filter="1-3, 5",
     )
     # -- result[0] filtered: segments 1,2,3,5 (1-based) with applied
     # labels bg/body/body/body --
@@ -692,28 +696,71 @@ def main() -> None:
         assert len(ui_imgs) == 6, (
             f"expected 6 segment previews, got {len(ui_imgs)}"
         )
+        # Every execution saves its previews into a fresh numbered run
+        # folder under temp/Lukutar/, so previews of different runs
+        # never mix.
+        run_subfolders: list[str] = []
         for entry in ui_imgs:
             assert entry["type"] == "temp"
             assert entry["filename"].startswith("tmp_segs_labels")
+            assert entry["subfolder"].startswith("Lukutar/segs_labels_"), (
+                f"preview not in a run folder under temp/Lukutar: {entry}"
+            )
+            run_subfolders.append(entry["subfolder"])
             full = os.path.join(
                 _fp.get_temp_directory(), entry["subfolder"], entry["filename"]
             )
             assert os.path.exists(full), f"preview file missing: {full}"
+        # One execution → all of its previews share one run folder.
+        assert len(set(run_subfolders)) == 1, f"run folders: {run_subfolders}"
+        first_run = run_subfolders[0]
     else:
         assert res["ui"]["images"] == []
 
+    # A segment may carry several labels: Detailer (Bundle) builds its
+    # prompt from all of them.  The former positional list is text
+    # outside tags and still fails.
+    res_multi = node.run(
+        image,
+        _fake_segs(count=6),
+        labels="|scene:1-3|\n|hand:2,3| |scene,hand:4|",
+        filter="'hand'",
+    )
+    multi_labels = [s.label for s in res_multi["result"][1][1]]
+    assert multi_labels == ["scene", "", ""], (
+        f"multi-label assignment mismatch: {multi_labels}"
+    )
+    # A quoted token selects every segment carrying the label.
+    assert [s.label for s in res_multi["result"][0][1]] == [
+        "scene,hand", "scene,hand", "scene,hand",
+    ], "quoted token must match a label among others"
+    try:
+        node.run(image, _fake_segs(count=6), labels="face,hand", filter="")
+    except ValueError as exc:
+        assert "Text outside tags" in str(exc), f"unexpected error: {exc}"
+    else:
+        raise AssertionError("positional label list must raise ValueError")
+
     # Empty SEGS: both outputs ARE the input object.
     empty_input_segs = ((0, 0), [])
-    res_empty = node.run(image, empty_input_segs, labels="x", filter="1")
+    res_empty = node.run(
+        image, empty_input_segs, labels="|x: 1|", filter="1"
+    )
     assert res_empty["result"] == (empty_input_segs, empty_input_segs)
     if preview_ok:
         assert len(res_empty["ui"]["images"]) == 1, (
             "empty SEGS preview shows the plain frame"
         )
+        # A new execution gets a run folder of its own.
+        second_run = res_empty["ui"]["images"][0]["subfolder"]
+        assert second_run.startswith("Lukutar/segs_labels_"), second_run
+        assert second_run != first_run, (
+            f"second execution reused the run folder: {second_run}"
+        )
 
     # Empty filter: nothing is selected — everything goes to remaining.
     segs_6 = _fake_segs(count=6)
-    res_all = node.run(image, segs_6, labels="a,b", filter="")
+    res_all = node.run(image, segs_6, labels="|a: 1| |b: 2|", filter="")
     filtered_all = res_all["result"][0]
     assert len(filtered_all[1]) == 0
     remaining_all = res_all["result"][1]
@@ -736,7 +783,10 @@ def main() -> None:
     # Label-based filter: quoted tokens match the assigned labels.
     segs_lbl = _fake_segs(count=6)
     res_label = node.run(
-        image, segs_lbl, labels="bg,body,body,bg,body,hand", filter="'body'"
+        image,
+        segs_lbl,
+        labels="|bg: 1, 4| |body: 2, 3, 5| |hand: 6|",
+        filter="'body'",
     )
     label_filtered = res_label["result"][0][1]
     assert [s.label for s in label_filtered] == ["body", "body", "body"], (
@@ -747,6 +797,215 @@ def main() -> None:
         # Previews always cover the FULL segment list (non-passing
         # segments are darkened, not removed).
         assert len(res_label["ui"]["images"]) == 6
+
+    # --- Detailer (Bundle): registered, wired to ComfyUI's real sampler
+    # lists, and its pipeline over the real comfy.utils resize.  The
+    # sampler, VAE and previewer are fakes — no model is loaded here.
+    assert "BundleDetailer" in mappings, "BundleDetailer not registered"
+    assert (
+        pack.NODE_DISPLAY_NAME_MAPPINGS.get("BundleDetailer")
+        == "Detailer (Bundle)"
+    )
+    detailer_mod = sys.modules[
+        "custom_nodes.ComfyUI-LukutarNodes.nodes.segs_detailer"
+    ]
+    detailer = mappings["BundleDetailer"]()
+    assert detailer.OUTPUT_NODE is True
+    assert detailer.RETURN_TYPES == ("IMAGE",)
+    assert detailer.RETURN_NAMES == ("image",)
+
+    detailer_ok = False
+    if COMFYUI_ROOT.exists():
+        sys.path.insert(0, str(COMFYUI_ROOT))
+        try:
+            import comfy.samplers as _comfy_samplers
+            import comfy.utils as _comfy_utils
+
+            detailer_ok = True
+        except ImportError:
+            pass
+        finally:
+            sys.path.remove(str(COMFYUI_ROOT))
+
+    if detailer_ok:
+        detailer_mod.comfy_utils = _comfy_utils
+        detailer_mod.comfy_samplers = _comfy_samplers
+
+        inputs = detailer.INPUT_TYPES()
+        assert "euler" in inputs["required"]["sampler_name"][0], (
+            "sampler list must come from comfy.samplers"
+        )
+        assert "normal" in inputs["required"]["scheduler"][0], (
+            "scheduler list must come from comfy.samplers"
+        )
+
+        class _FakeSample:
+            '''comfy.sample stand-in: repaints the whole crop.'''
+
+            calls: list[dict] = []
+
+            @staticmethod
+            def prepare_noise(latent_image, seed, noise_inds=None):
+                return torch.zeros_like(latent_image)
+
+            @classmethod
+            def sample(cls, model, noise, steps, cfg, sampler_name,
+                       scheduler, positive, negative, latent_image,
+                       **kwargs):
+                cls.calls.append(
+                    {
+                        "positive": positive,
+                        "mask": kwargs["noise_mask"],
+                        "latent_hw": tuple(latent_image.shape[-2:]),
+                    }
+                )
+                for step in range(steps):
+                    kwargs["callback"](step, latent_image, None, steps)
+                return latent_image + 2.0
+
+        class _FakeVAE:
+            '''Pixel <-> latent by 8x nearest resampling.'''
+
+            @staticmethod
+            def spacial_compression_encode():
+                return 8
+
+            @staticmethod
+            def encode(pixels):
+                return pixels[:, ::8, ::8, :].movedim(-1, 1)
+
+            @staticmethod
+            def decode(samples):
+                return (
+                    samples[..., :3]
+                    .repeat_interleave(8, -2)
+                    .repeat_interleave(8, -1)
+                    .movedim(1, -1)
+                )
+
+        detailer_mod.comfy_sample = _FakeSample
+        detailer_mod.latent_preview = None
+        # The segment previews are saved by the label filter's saver —
+        # the real one, whose module globals were patched above.
+        bundle = {
+            "model": types.SimpleNamespace(
+                load_device="cpu",
+                model=types.SimpleNamespace(latent_format=None),
+            ),
+            # A stand-in: encode_conditioning is replaced below.
+            "clip": object(),
+            "vae": _FakeVAE(),
+            "pos_cond": "BASE_POS",
+            "neg_cond": "BASE_NEG",
+            "latent": {},
+            "img": None,
+        }
+        detailer_mod.encode_conditioning = (
+            lambda clip, text, token_norm, weight_interp: text
+        )
+        annotated = mappings["PromptAnnotate"]().annotate(
+            "quality, |face:eyes|"
+        )[0]
+
+        frame = torch.zeros((1, 72, 96, 3), dtype=torch.float32) + 0.5
+        res_det = detailer.detail(
+            frame,
+            _fake_segs(),
+            bundle=bundle,
+            seed=1,
+            steps=2,
+            cfg=7.0,
+            sampler_name="euler",
+            scheduler="normal",
+            denoise=0.5,
+            resize_size=64,
+            resize_side="max side",
+            upscale_method="lanczos",
+            blur=4,
+            blur_direction="center",
+            cycle=2,
+            annotations=annotated,
+        )
+        (out,) = res_det["result"]
+        assert out.shape == frame.shape, f"output shape changed: {out.shape}"
+        assert len(_FakeSample.calls) == 2, "one sampling pass per cycle step"
+        # 48 -> 56 -> 64: the working crop grows between the two passes.
+        assert [call["latent_hw"] for call in _FakeSample.calls] == [
+            (7, 7), (8, 8),
+        ], f"unexpected working sizes: {_FakeSample.calls}"
+        assert tuple(_FakeSample.calls[0]["mask"].shape) == (1, 1, 56, 56)
+        # The segment's label is "face": its prompt is the face part
+        # plus the unlabelled text, in prompt order.
+        assert _FakeSample.calls[0]["positive"] == "quality, eyes", (
+            f"unexpected segment prompt: {_FakeSample.calls[0]['positive']!r}"
+        )
+        # Mask centre repainted; outside the crop untouched; in range.
+        assert abs(float(out[0, 32, 32, 0]) - 1.0) < 1e-4, (
+            f"mask centre not repainted: {float(out[0, 32, 32, 0])}"
+        )
+        assert abs(float(out[0, 32, 72, 0]) - 0.5) < 1e-6, (
+            "pixels outside the segment crop must stay untouched"
+        )
+        assert float(out.min()) >= 0.0 and float(out.max()) <= 1.0
+        # The preview is the refined segment, not the whole image: one
+        # temp PNG in a fresh run folder of its own series.
+        if preview_ok:
+            (ref,) = res_det["ui"]["images"]
+            assert ref["type"] == "temp"
+            assert ref["filename"] == "tmp_segs_detailer_00001.png", ref
+            assert ref["subfolder"].startswith("Lukutar/segs_detailer_"), (
+                f"preview not in a run folder under temp/Lukutar: {ref}"
+            )
+            full = os.path.join(
+                _fp.get_temp_directory(), ref["subfolder"], ref["filename"]
+            )
+            assert os.path.exists(full), f"preview file missing: {full}"
+            # The segment's 48x48 crop region of the 72x96 frame: the
+            # mask centre repainted, the crop corner left as it was.
+            with _PilImage.open(full) as preview:
+                assert preview.size == (48, 48), f"preview size: {preview.size}"
+                pixels = np.asarray(preview.convert("RGB"))
+            assert tuple(pixels[24, 24]) == (255, 255, 255), (
+                f"mask centre not repainted in the preview: {pixels[24, 24]}"
+            )
+            assert tuple(pixels[1, 1]) == (127, 127, 127), (
+                f"crop corner changed in the preview: {pixels[1, 1]}"
+            )
+        else:
+            assert res_det["ui"]["images"] == []
+
+        # A segment labelled "all" takes the whole prompt; two groups
+        # written with only a space between them come out comma-separated.
+        all_segs = _fake_segs()
+        all_segs[1][0] = all_segs[1][0]._replace(label="all")
+        _FakeSample.calls.clear()
+        detailer.detail(
+            frame,
+            all_segs,
+            bundle=bundle,
+            seed=1,
+            steps=2,
+            cfg=7.0,
+            sampler_name="euler",
+            scheduler="normal",
+            denoise=0.5,
+            resize_size=64,
+            resize_side="max side",
+            upscale_method="lanczos",
+            blur=4,
+            blur_direction="center",
+            cycle=1,
+            annotations=mappings["PromptAnnotate"]().annotate(
+                "quality, |face:eyes| |hand:gloves|"
+            )[0],
+        )
+        assert _FakeSample.calls[0]["positive"] == "quality, eyes, gloves", (
+            f"'all' segment did not get the whole prompt: "
+            f"{_FakeSample.calls[0]['positive']!r}"
+        )
+        print("Detailer (Bundle): e2e over real comfy.utils verified")
+    else:
+        print("NOTE: ComfyUI comfy.utils unavailable, Detailer e2e skipped")
 
     # Prompt annotation nodes.
     assert "PromptAnnotate" in mappings, "PromptAnnotate not registered"

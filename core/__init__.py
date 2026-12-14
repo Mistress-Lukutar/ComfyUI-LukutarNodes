@@ -2,8 +2,8 @@
 File:   __init__.py
 Brief:  Core processing engines for the LukutarNodes pack.
 Author: Mistress-Lukutar
-Date:   2026-08-28
-Version: v0.6.0
+Date:   2026-12-14
+Version: v0.7.0
 '''
 
 from __future__ import annotations
@@ -73,6 +73,7 @@ from .prompt_annotator import (
     edit_segment,
     labels_text,
     parse_annotated_prompt,
+    prompt_for_labels,
     segment_text,
     to_impact_wildcard,
     to_markup,
@@ -86,18 +87,42 @@ from .segs_crop_fitter import (
     fit_crop_region,
     realign_mask,
 )
+from .segs_detailer import (
+    BLUR_DIRECTIONS,
+    DEFAULT_BLUR,
+    DEFAULT_BLUR_DIRECTION,
+    DEFAULT_RESIZE_SIDE,
+    DEFAULT_RESIZE_SIZE,
+    DEFAULT_UPSCALE_METHOD,
+    RESIZE_SIDES,
+    SHEET_GAP,
+    UPSCALE_METHODS,
+    contact_sheet,
+    crop_scale,
+    cycle_scales,
+    cycle_sizes,
+    feather_mask,
+    model_prefactor,
+    scaled_size,
+)
 
 __all__ = [
     "A1111_SAMPLERS",
     "DEFAULT_SAMPLER",
     "HASH_CACHE_FILENAME",
     "MODEL_HASH_CHARS",
+    "BLUR_DIRECTIONS",
     "COLOR_AUTO",
     "COLOR_MODES",
     "COLOR_SINGLE",
+    "DEFAULT_BLUR",
+    "DEFAULT_BLUR_DIRECTION",
     "DEFAULT_EVAL_SIGMA",
     "DEFAULT_LABEL",
     "DEFAULT_ROUND_TO",
+    "DEFAULT_RESIZE_SIDE",
+    "DEFAULT_RESIZE_SIZE",
+    "DEFAULT_UPSCALE_METHOD",
     "DISABLE_METHODS",
     "EDIT_MODES",
     "EVAL_METRICS",
@@ -119,6 +144,9 @@ __all__ = [
     "MODE_ASPECT",
     "MODE_EXACT",
     "PALETTE",
+    "RESIZE_SIDES",
+    "SHEET_GAP",
+    "UPSCALE_METHODS",
     "AnnotatedPrompt",
     "ColorMatcher",
     "ColorMatchError",
@@ -136,18 +164,26 @@ __all__ = [
     "build_parameters",
     "check_disable_method",
     "compute_model_hash",
+    "contact_sheet",
+    "crop_scale",
+    "cycle_scales",
+    "cycle_sizes",
     "edit_segment",
+    "feather_mask",
     "fit_crop_region",
     "format_caption",
     "get_model_hash_cache",
     "labels_text",
+    "model_prefactor",
     "order_states",
     "parse_annotated_prompt",
     "parse_group_states",
     "parse_sort_order",
+    "prompt_for_labels",
     "quote_a1111",
     "realign_mask",
     "scale_detections",
+    "scaled_size",
     "segment_text",
     "sort_group_titles",
     "sort_meta_inputs",
