@@ -3,8 +3,8 @@ File:   segs_label_filter.py
 Brief:  SEGS label assignment + numeric-index filter + per-segment
         preview engine.
 Author: Mistress-Lukutar
-Date:   2026-11-18
-Version: v0.5.1
+Date:   2026-12-14
+Version: v0.6.1
 '''
 
 from __future__ import annotations
@@ -12,13 +12,18 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import cv2
 import numpy as np
 
 from .detection_renderer import PALETTE, draw_corner_caption
+from .prompt_annotator import (
+    LABEL_SEPARATOR,
+    LABELS_SEPARATOR,
+    SPAN_DELIMITER,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +33,27 @@ DIM_FACTOR = 0.6
 MIN_ALPHA = 0.25
 #: Caption color for segments not passing the filter (RGB).
 DIM_GRAY = (80, 80, 80)
+
+#: Name prefix of the per-run preview folders (``segs_labels_00001``,
+#: ``segs_labels_00002``, …).
+RUN_FOLDER_PREFIX = "segs_labels"
+#: Zero-padded width of the per-run preview folder numbers.
+RUN_FOLDER_WIDTH = 5
+
+#: Allowed label characters — the Prompt Annotate label charset, a
+#: subset of Impact Pack's ``[LAB]`` wildcard key charset.
+_LABEL_PATTERN = re.compile(r"[A-Za-z0-9_]+")
+
+#: Characters accepted between two tags, and stripped around a tag's
+#: segment list.
+_SEPARATORS = " \t\r\n,"
+
+#: Length of the snippet quoted in label markup error messages.
+_ERROR_SNIPPET = 24
+
+#: Separator joining the labels of one segment — the same comma the tag
+#: markup uses inside ``|label1,label2: segments|``.
+SEG_LABEL_SEPARATOR = ","
 
 
 def _split_filter_tokens(text: str) -> list[str]:
@@ -65,6 +91,24 @@ def _split_filter_tokens(text: str) -> list[str]:
     return tokens
 
 
+def split_seg_labels(text: str) -> tuple[str, ...]:
+    '''Split a segment's label into the labels it carries.
+
+    Args:
+        text: The SEG ``label`` field: one label, or several joined
+            with `SEG_LABEL_SEPARATOR`; may be empty.
+
+    Returns:
+        The labels in written order, stripped; empty pieces are
+        dropped — ``""`` for an unlabeled segment.
+    '''
+    return tuple(
+        piece.strip()
+        for piece in text.split(SEG_LABEL_SEPARATOR)
+        if piece.strip()
+    )
+
+
 def parse_index_filter(
     text: str,
     count: int,
@@ -76,9 +120,10 @@ def parse_index_filter(
     1-based; ``0`` is invalid and skipped.  Ranges ``A-B`` expand to
     all integers from ``min(A,B)`` through ``max(A,B)`` (inclusive),
     clamped to ``[1, count]``.  A quoted token (``'face'`` or
-    ``"bg"``) selects every segment whose assigned label equals the
-    quoted text exactly (case-sensitive); quotes may contain spaces
-    and commas.  An EMPTY text selects nothing.
+    ``"bg"``) selects every segment that carries the quoted text as
+    one of its labels (case-sensitive; a segment may carry several,
+    e.g. ``scene,hand``); quotes may contain spaces and commas.  An
+    EMPTY text selects nothing.
 
     Args:
         text: Filter string such as "1,2,3,4", "1-5, 8" or
@@ -101,7 +146,7 @@ def parse_index_filter(
     for token in _split_filter_tokens(stripped):
         if not token:
             continue
-        # Quoted token: match segments by assigned label.
+        # Quoted token: select segments by their labels.
         if len(token) >= 2 and token[0] == token[-1] and token[0] in '\'"':
             quoted = token[1:-1]
             if labels is None:
@@ -110,10 +155,15 @@ def parse_index_filter(
                     token,
                 )
                 continue
+            # An empty quoted token picks the unlabeled segments.
             matched = [
                 i
                 for i, label in enumerate(labels[:count])
-                if label == quoted
+                if (
+                    not split_seg_labels(label)
+                    if not quoted
+                    else quoted in split_seg_labels(label)
+                )
             ]
             if not matched:
                 logger.info("Label %r matches no segment, skipping", quoted)
@@ -159,37 +209,149 @@ def parse_index_filter(
     return result
 
 
-def parse_labels(text: str, count: int) -> list[str]:
-    '''Split a label string into exactly *count* entries.
+def _snippet(text: str, position: int) -> str:
+    '''Quote a short fragment of `text` at `position` for messages.'''
+    return text[position : position + _ERROR_SNIPPET]
 
-    Split on ``\",\"`` and newlines; empty pieces are valid positional
-    entries (e.g. ``"bg,,body\"`` → ``["bg", "", "body"]``).  Inner
-    spaces are preserved.
+
+def _parse_tag_labels(labels_part: str, position: int) -> list[str]:
+    '''Split and validate the label list of one tag.
+
+    Mirrors the tag label validation of ``core/prompt_annotator.py``.
 
     Args:
-        text: Comma/newline-separated label string.
+        labels_part: Raw label list from inside the tag.
+        position: Offset of the opening delimiter, for error messages.
+
+    Returns:
+        Deduplicated labels in tag order.
+
+    Raises:
+        ValueError: On an empty or invalid label name.
+    '''
+    labels: list[str] = []
+    for label in labels_part.split(LABELS_SEPARATOR):
+        label = label.strip()
+        if not label:
+            raise ValueError(
+                f"Empty label in tag starting at position {position}"
+            )
+        if not _LABEL_PATTERN.fullmatch(label):
+            raise ValueError(
+                f"Invalid label {label!r} in tag starting at position "
+                f"{position}: labels may only contain letters, digits and "
+                "underscores"
+            )
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def parse_label_markup(text: str, count: int) -> list[str]:
+    '''Parse ``|label: segments|`` markup into exactly *count* labels.
+
+    The markup reuses the Prompt Annotate tag syntax with a 1-based
+    segment list in place of the prompt text: ``|scene:1-3|``,
+    ``|hand:4, 5|``.  Every segment listed under a tag receives the
+    tag's labels — a tag may carry several, as in Prompt Annotate
+    (``|scene,hand:2|``) — and a segment listed under several tags
+    collects all of their labels, in tag order.  The list follows the
+    ``filter`` grammar (single numbers, inclusive ranges,
+    commas/whitespace as separators) and its leniency — out-of-range
+    indices and invalid tokens are skipped with a warning, ranges are
+    clamped.  Tags may share a line or sit on separate ones; only
+    whitespace and commas may appear between them.  Segments listed
+    under no tag keep an empty label.
+
+    Args:
+        text: Raw markup (may be empty).
         count: Number of segments to produce labels for.
 
     Returns:
-        A list of exactly *count* strings (padded with ``""`` if needed,
-        extras silently dropped).
+        A list of exactly *count* strings — the labels of each segment
+        joined with `SEG_LABEL_SEPARATOR`, ``""`` for the unlabeled
+        ones; read them back with `split_seg_labels`.
+
+    Raises:
+        ValueError: On malformed markup — an unclosed tag, a tag
+            without ``:`` or without a segment list, an invalid label,
+            text outside tags.
     '''
-    if not text:
-        return [''] * count
+    # Labels collected per segment (0-based), in tag order.
+    assigned: list[list[str]] = [[] for _ in range(count)]
+    pos = 0
+    while True:
+        pipe = text.find(SPAN_DELIMITER, pos)
+        end = pipe if pipe != -1 else len(text)
+        between = text[pos:end]
+        if between.strip(_SEPARATORS):
+            start = pos + len(between) - len(between.lstrip(_SEPARATORS))
+            raise ValueError(
+                f"Text outside tags at position {start}: "
+                f"{_snippet(text, start)!r}; labels are assigned with "
+                f"'{SPAN_DELIMITER}label{LABEL_SEPARATOR} 1-3, 5"
+                f"{SPAN_DELIMITER}' tags"
+            )
+        if pipe == -1:
+            break
+        close = text.find(SPAN_DELIMITER, pipe + 1)
+        if close == -1:
+            raise ValueError(
+                f"Unclosed tag starting at position {pipe}: "
+                f"{_snippet(text, pipe)!r}"
+            )
+        body = text[pipe + 1 : close]
+        separator = body.find(LABEL_SEPARATOR)
+        if separator == -1:
+            raise ValueError(
+                f"Tag starting at position {pipe} has no "
+                f"{LABEL_SEPARATOR!r} between label and segments: "
+                f"{_snippet(text, pipe)!r}"
+            )
+        labels = _parse_tag_labels(body[:separator], pipe)
+        spec = body[separator + 1 :]
+        if not spec.strip(_SEPARATORS):
+            raise ValueError(
+                f"Tag starting at position {pipe} lists no segments: "
+                f"{_snippet(text, pipe)!r}"
+            )
+        for index in parse_index_filter(spec, count):
+            for label in labels:
+                if label not in assigned[index]:
+                    assigned[index].append(label)
+        pos = close + 1
 
-    pieces = re.split(r'[,\n]', text)
-    stripped_pieces = [p.strip() for p in pieces]
+    return [SEG_LABEL_SEPARATOR.join(labels) for labels in assigned]
 
-    if len(stripped_pieces) > count:
-        logger.debug(
-            "parse_labels: %d tokens for %d segments; dropping extras",
-            len(stripped_pieces), count,
-        )
 
-    result = stripped_pieces[:count]
-    while len(result) < count:
-        result.append('')
-    return result
+def next_run_folder(
+    existing: Iterable[str],
+    prefix: str = RUN_FOLDER_PREFIX,
+) -> str:
+    '''Name the preview folder of a fresh run.
+
+    Every node execution saves its previews into a folder of its own,
+    numbered one past the highest ``<prefix>_<number>`` already present
+    among *existing* — the entries of the previews' base folder — so
+    previews of different runs never mix.  Entries that are not numbered
+    run folders of that prefix are ignored.
+
+    Args:
+        existing: Entry names currently in the previews' base folder.
+        prefix: Base name of the run folders; the label filter's
+            ``segs_labels`` by default.
+
+    Returns:
+        The folder name, e.g. ``"segs_labels_00042"``; nothing of that
+        name exists among *existing*.
+    '''
+    stem = f"{prefix}_"
+    highest = 0
+    for name in existing:
+        number = name[len(stem):] if name.startswith(stem) else ""
+        if number.isdecimal():
+            highest = max(highest, int(number))
+    return f"{stem}{highest + 1:0{RUN_FOLDER_WIDTH}d}"
 
 
 def split_segs(
@@ -268,18 +430,21 @@ def _label_color_map(
     segments: list[Any],
     selected: set[int] | None,
 ) -> dict[str, tuple[int, int, int]]:
-    '''Map each distinct base label of the passing segments to its
-    palette color (same label = same color).'''
+    '''Map each distinct first label of the passing segments to its
+    palette color (same first label = same color; a multi-label
+    segment takes the color of its first label).'''
     if selected is None:
         passing_indices: Sequence[int] = range(len(segments))
     else:
         passing_indices = [i for i in range(len(segments)) if i in selected]
-    passing_labels = sorted(
-        {str(getattr(segments[i], "label", "")) for i in passing_indices}
-    )
+    first_labels: set[str] = set()
+    for i in passing_indices:
+        labels = split_seg_labels(str(getattr(segments[i], "label", "")))
+        if labels:
+            first_labels.add(labels[0])
     return {
         lbl: PALETTE[idx % len(PALETTE)]
-        for idx, lbl in enumerate(passing_labels)
+        for idx, lbl in enumerate(sorted(first_labels))
     }
 
 
@@ -420,8 +585,10 @@ def build_segment_previews(
         canvas = np.clip(np.rint(canvas), 0.0, 255.0).astype(np.uint8)
 
         base_label = str(getattr(seg, "label", ""))
+        # The caption shows every label; the color follows the first.
+        color_key = next(iter(split_seg_labels(base_label)), "")
         color = (
-            color_map.get(base_label, PALETTE[0]) if passing else DIM_GRAY
+            color_map.get(color_key, PALETTE[0]) if passing else DIM_GRAY
         )
         if base_label:
             draw_corner_caption(

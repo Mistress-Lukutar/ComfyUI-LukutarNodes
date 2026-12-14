@@ -1,11 +1,11 @@
 '''
 File:   segs_label_filter.py
-Brief:  ComfyUI node that assigns labels to SEGS segments and filters
-        them by numeric index, previewing one image per segment
-        (SEGSPreview-style, non-passing darkened).
+Brief:  ComfyUI node that assigns labels to SEGS segments from inline
+        markup and filters them by numeric index, previewing one image
+        per segment (SEGSPreview-style, non-passing darkened).
 Author: Mistress-Lukutar
-Date:   2026-11-18
-Version: v0.5.1
+Date:   2026-12-14
+Version: v0.7.0
 '''
 
 from __future__ import annotations
@@ -20,8 +20,9 @@ import torch
 from ..core.segs_label_filter import (
     assign_seg_labels,
     build_segment_previews,
+    next_run_folder,
     parse_index_filter,
-    parse_labels,
+    parse_label_markup,
     split_segs,
 )
 from ..utils.images import tensor_to_frames
@@ -39,8 +40,13 @@ except ImportError:  # pragma: no cover - exercised only outside runtime
     Image = None  # type: ignore[assignment]
 
 
-#: Temp-file prefix for in-node previews.
-PREVIEW_PREFIX = "tmp_segs_labels"
+#: Base subfolder of the ComfyUI temp directory the previews live in;
+#: every execution saves into a fresh numbered folder inside it.
+PREVIEW_SUBFOLDER = "Lukutar"
+#: Base name of this node's previews: each execution writes its frames
+#: into a fresh ``<PREVIEW_BASE>_<NNNNN>/`` run folder as
+#: ``tmp_<PREVIEW_BASE>_<NNNNN>.png``.
+PREVIEW_BASE = "segs_labels"
 
 
 def _to_numpy(value: Any) -> np.ndarray:
@@ -82,14 +88,27 @@ def _as_mask(value: Any) -> np.ndarray | None:
     return np.clip(arr, 0.0, 1.0)
 
 
-def _save_temp_previews(frames: list[np.ndarray]) -> list[dict[str, str]]:
-    '''Save rendered frames as temp PNGs for the frontend preview.
+def _save_temp_previews(
+    frames: list[np.ndarray],
+    base: str = PREVIEW_BASE,
+    png_info: Any = None,
+) -> list[dict[str, str]]:
+    '''Save frames as temp PNGs for the frontend preview.
 
-    Files are named ``tmp_segs_labels_*.png`` in the ComfyUI temp
-    directory.
+    Every call — one node execution — creates a fresh run folder
+    ``Lukutar/<base>_<NNNNN>/`` under the ComfyUI temp directory
+    (never the temp root) and writes its frames there as
+    ``tmp_<base>_<NNNNN>.png``, so previews of different runs never
+    mix.  The folder is numbered one past the highest already present
+    among the folders of the same base.  An empty *frames* list
+    creates nothing.
 
     Args:
-        frames: List of HWC uint8 or float32 RGB frames to save.
+        frames: List of HWC uint8 or float32 RGB(A) frames to save.
+        base: Base name of the run folders and files; this node's
+            previews by default (Detailer (Bundle) passes its own).
+        png_info: Optional :class:`PIL.PngImagePlugin.PngInfo` chunks
+            to embed (``prompt``/``workflow``).
 
     Returns:
         List of ``{"filename", "subfolder", "type"}`` ui references.
@@ -99,52 +118,71 @@ def _save_temp_previews(frames: list[np.ndarray]) -> list[dict[str, str]]:
     '''
     if folder_paths is None or Image is None:
         raise RuntimeError("Previews require the ComfyUI runtime.")
-    full_output_folder, filename, counter, subfolder, _ = (
-        folder_paths.get_save_image_path(
-            PREVIEW_PREFIX,
-            folder_paths.get_temp_directory(),
-            int(frames[0].shape[0]),
-            int(frames[0].shape[1]),
-        )
+    if not frames:
+        return []
+
+    base_dir = os.path.join(
+        folder_paths.get_temp_directory(), *PREVIEW_SUBFOLDER.split("/")
     )
+    os.makedirs(base_dir, exist_ok=True)
+    # Fresh folder per run: its name is always new, so the creation
+    # must not quietly reuse an existing folder.
+    run_folder = next_run_folder(os.listdir(base_dir), base)
+    os.makedirs(os.path.join(base_dir, run_folder))
+
     results: list[dict[str, str]] = []
-    for frame in frames:
+    for number, frame in enumerate(frames, start=1):
         arr = np.clip(frame, 0.0, 255.0).astype(np.uint8)
         pil_image = Image.fromarray(arr)
-        file = f"{filename}_{counter:05}.png"
+        file = f"tmp_{base}_{number:05}.png"
         pil_image.save(
-            os.path.join(full_output_folder, file),
+            os.path.join(base_dir, run_folder, file),
+            pnginfo=png_info,
             compress_level=1,
         )
         results.append(
-            {"filename": file, "subfolder": subfolder, "type": "temp"}
+            {
+                "filename": file,
+                "subfolder": f"{PREVIEW_SUBFOLDER}/{run_folder}",
+                "type": "temp",
+            }
         )
-        counter += 1
     return results
 
 
 class SegsLabelFilterNode:
     '''Assign labels to Impact Pack SEGS segments and filter by index.
 
-    Writes label strings onto the SEG namedtuples so they travel
-    downstream.  Segments passing the filter (numbers, ranges or
-    quoted labels) are placed in ``filtered_segs``; the rest go into
-    ``remaining_segs``.  An empty filter selects nothing — every
-    segment goes to ``remaining_segs``.  The
-    preview shows one image per segment (SEGSPreview style): the SEG's
-    ``cropped_image`` when the detector provided one, otherwise the
-    input image cropped by the segment's crop region.  The non-masked
-    part of every preview is transparent (alpha from the segment's
-    cropped mask, floored at 0.25 — always on, like Impact Pack's SEGS
-    Preview); previews of non-passing segments are darkened to 40%
-    brightness (fixed factor 0.6), passing ones keep palette caption
-    colors.  No bbox rectangle is drawn — each preview carries the
-    segment label as a caption plate at its top-left corner and its
+    Labels come from ``|label: segments|`` markup — the Prompt Annotate
+    tag syntax with a 1-based segment list in place of the prompt text,
+    e.g. ``|scene:1-3|`` / ``|hand:4,5|``.  Every listed segment gets
+    the tag's label written onto its SEG namedtuple, so it travels
+    downstream (Detailer (SEGS) matches it against the ``[label]``
+    lines of a ``[LAB]`` wildcard).  A segment may carry several
+    labels — a comma list in one tag or several tags; they are stored
+    comma-joined in tag order, which Detailer (SEGS) matches as a
+    whole, so multi-label segments are read by Detailer (Bundle) only.
+    Segments passing the filter (numbers, ranges or quoted labels) are
+    placed in ``filtered_segs``; the rest go into ``remaining_segs``.
+    An empty filter selects nothing — every segment goes to
+    ``remaining_segs``.
+    The preview shows one image per segment (SEGSPreview style): the
+    SEG's ``cropped_image`` when the detector provided one, otherwise
+    the input image cropped by the segment's crop region.  The
+    non-masked part of every preview is transparent (alpha from the
+    segment's cropped mask, floored at 0.25 — always on, like Impact
+    Pack's SEGS Preview); previews of non-passing segments are darkened
+    to 40% brightness (fixed factor 0.6), passing ones keep palette
+    caption colors.  No bbox rectangle is drawn — each preview carries
+    the segment label as a caption plate at its top-left corner and its
     1-based number as a plate at the bottom-right corner, with the
     caption font size set by ``font_size``.
 
     Numbering is 1-based from the full input list, matching what the
-    user sees on the preview.
+    user sees on the preview; the markup and the filter refer to these
+    numbers.  Previews are saved as temp PNGs in a fresh run folder per
+    execution — ``Lukutar/segs_labels_00001/``, ``segs_labels_00002/``,
+    … — under the ComfyUI temp directory.
 
     OUTPUT_NODE = True: this node pushes its preview frames through the
     frontend context-menu channel without requiring downstream consumers.
@@ -153,11 +191,13 @@ class SegsLabelFilterNode:
         image: The SEGS-detected image; the crop source for segments
             without ``cropped_image``.
         segs: Impact Pack SEGS payload from a detector (e.g. SEGM).
-        labels: Comma/newline-separated label per segment in order;
-            empty entries are valid positional slots.
+        labels: ``|label: segments|`` markup, e.g. ``|scene:1-3|`` and
+            ``|hand:4,5|`` on separate lines; segment lists follow the
+            filter grammar; a tag may assign several labels
+            (``|scene,hand:4|``).
         filter: 1-based index filter like "1,2,3", "1-5, 8" or
-            "1,3,'face', 10" (quoted tokens match assigned labels
-            exactly); an empty filter selects nothing.
+            "1,3,'face', 10" (a quoted label selects every segment
+            carrying it); an empty filter selects nothing.
         font_size: Caption font size (OpenCV font scale).
 
     Returns:
@@ -165,7 +205,10 @@ class SegsLabelFilterNode:
         containing ``(filtered_segs, remaining_segs)``.
 
     Raises:
-        ValueError: If the SEGS payload is malformed.
+        ValueError: If the SEGS payload is malformed or the label
+            markup is invalid (malformed tag, empty or invalid label,
+            text outside tags — including the former positional
+            comma-separated list).
     '''
 
     CATEGORY = "Lukutar/Image"
@@ -202,9 +245,11 @@ class SegsLabelFilterNode:
                         "multiline": True,
                         "default": "",
                         "tooltip": (
-                            "Comma/newline-separated label per segment in"
-                            " order, e.g. 'bg,body,body,bg,body,hand';"
-                            " missing labels result in empty strings"
+                            "Labels as |label: segments| tags, e.g."
+                            " '|scene:1-3| |hand:4,5|' - segments by the"
+                            " numbers shown on the preview, numbers and"
+                            " ranges like the filter; a segment takes one"
+                            " label only"
                         ),
                     },
                 ),
@@ -257,7 +302,8 @@ class SegsLabelFilterNode:
         Args:
             image: ComfyUI IMAGE batch (B, H, W, 3) [0, 1] RGB.
             segs: Impact Pack SEGS payload shaped ((h, w), [SEG, ...]).
-            labels: Comma/newline-separated label string per segment.
+            labels: ``|label: segments|`` markup; a tag may assign
+                several labels (``|scene,hand:4|``).
             filter: 1-based numeric index filter string; an empty
                 filter selects nothing.
             font_size: Caption font size (OpenCV font scale).
@@ -267,7 +313,8 @@ class SegsLabelFilterNode:
             ``result`` containing ``(filtered_segs, remaining_segs)``.
 
         Raises:
-            ValueError: If the SEGS payload is malformed.
+            ValueError: If the SEGS payload is malformed or the label
+                markup is invalid.
         '''
         # 1. Convert image to frames; crops without a SEG
         # cropped_image are taken from the first frame.
@@ -287,7 +334,7 @@ class SegsLabelFilterNode:
             ) from err
 
         # 3. Parse labels and filter.
-        labels_list = parse_labels(labels, len(segments))
+        labels_list = parse_label_markup(labels, len(segments))
         selected = parse_index_filter(filter, len(segments), labels_list)
 
         # 4. Assign labels to segments.

@@ -3,11 +3,12 @@ File:   test_segs_label_filter.py
 Brief:  Unit tests for the SEGS label assignment + numeric-index filter engine.
 Author: Mistress-Lukutar
 Date:   2026-11-18
-Version: v0.1.0
+Version: v0.2.0
 
-Tests parse_index_filter, parse_labels, split_segs, assign_seg_labels and
-build_segment_previews from core/segs_label_filter.py.  Torch-free; uses
-numpy (preview tests go through draw_corner_caption).
+Tests parse_index_filter, parse_label_markup, split_seg_labels,
+next_run_folder, split_segs, assign_seg_labels and
+build_segment_previews from core/segs_label_filter.py.  Torch-free;
+uses numpy (preview tests go through draw_corner_caption).
 '''
 
 from __future__ import annotations
@@ -22,10 +23,14 @@ from comfyui_lukutar_nodes.core.segs_label_filter import (
     DIM_FACTOR,
     DIM_GRAY,
     MIN_ALPHA,
+    RUN_FOLDER_WIDTH,
+    SEG_LABEL_SEPARATOR,
     assign_seg_labels,
     build_segment_previews,
+    next_run_folder,
     parse_index_filter,
-    parse_labels,
+    parse_label_markup,
+    split_seg_labels,
     split_segs,
 )
 
@@ -225,6 +230,15 @@ def test_parse_label_token_case_sensitive() -> None:
     assert parse_index_filter("'Body'", 1, labels) == set()
 
 
+def test_parse_label_token_matches_any_label_of_a_segment() -> None:
+    """A quoted token selects every segment carrying the label, alone
+    or among others."""
+    labels = ["bg", "scene,hand", "hand", "bg"]
+    assert parse_index_filter("'hand'", 4, labels) == {1, 2}
+    assert parse_index_filter("'scene'", 4, labels) == {1}
+    assert parse_index_filter("'bg'", 4, labels) == {0, 3}
+
+
 def test_parse_label_token_without_labels_skipped() -> None:
     """Quoted tokens without a label list are skipped with a warning."""
     assert parse_index_filter("2,'face'", 3) == {1}
@@ -245,57 +259,245 @@ def test_parse_mixed_numbers_ranges_labels() -> None:
 
 
 # ======================================================================
-# parse_labels tests                                                     #
+# parse_label_markup tests                                               #
 # ======================================================================
 
 
-def test_parse_labels_empty_count_3() -> None:
-    """Empty string with count 3 → ['', '', '']."""
-    result = parse_labels("", 3)
-    assert result == ["", "", ""]
+def test_markup_empty_count_3() -> None:
+    """Empty / whitespace-only markup → every segment unlabeled."""
+    assert parse_label_markup("", 3) == ["", "", ""]
+    assert parse_label_markup(" \n ", 3) == ["", "", ""]
 
 
-def test_parse_labels_exact_count() -> None:
-    """'bg,body,body,bg,body,hand' with count 6 → 6 entries."""
-    result = parse_labels("bg,body,body,bg,body,hand", 6)
-    assert len(result) == 6
-    assert result == ["bg", "body", "body", "bg", "body", "hand"]
+def test_markup_single_tag() -> None:
+    """'|hand:4,5|' with count 6 → segments 4 and 5 labeled."""
+    result = parse_label_markup("|hand:4,5|", 6)
+    assert result == ["", "", "", "hand", "hand", ""]
 
 
-def test_parse_labels_padded() -> None:
-    """'bg,body' with count 4 → ['bg', 'body', '', '']."""
-    result = parse_labels("bg,body", 4)
-    assert result == ["bg", "body", "", ""]
+def test_markup_range_and_several_tags() -> None:
+    """Range + singles, one tag per line."""
+    result = parse_label_markup("|scene:1-3|\n|hand:4,5|", 6)
+    assert result == ["scene", "scene", "scene", "hand", "hand", ""]
 
 
-def test_parse_labels_extras_dropped() -> None:
-    """'a,b,c,d,e' with count 3 → ['a', 'b', 'c']."""
-    result = parse_labels("a,b,c,d,e", 3)
-    assert result == ["a", "b", "c"]
+def test_markup_tags_on_one_line() -> None:
+    """Tags may share a line, separated by spaces or commas."""
+    result = parse_label_markup("|a:1|, |b:2| |a:3-4|", 4)
+    assert result == ["a", "b", "a", "a"]
 
 
-def test_parse_labels_empty_piece_positional() -> None:
-    """'bg,,body' with count 3 → ['bg', '', 'body']."""
-    result = parse_labels("bg,,body", 3)
-    assert result == ["bg", "", "body"]
+def test_markup_whitespace_inside_tag() -> None:
+    """Spaces around ':' and inside the segment list are ignored."""
+    result = parse_label_markup("| a : 1 2 , 3 |", 3)
+    assert result == ["a", "a", "a"]
 
 
-def test_parse_labels_stripped() -> None:
-    """' bg , body ' with count 2 → ['bg', 'body']."""
-    result = parse_labels(" bg , body ", 2)
-    assert result == ["bg", "body"]
+def test_markup_same_label_in_several_tags() -> None:
+    """A label may be spread over several tags (no conflict)."""
+    result = parse_label_markup("|face:1|\n|face:5|", 5)
+    assert result == ["face", "", "", "", "face"]
 
 
-def test_parse_labels_newline_separator() -> None:
-    """'bg\\nbody' with count 2 → ['bg', 'body']."""
-    result = parse_labels("bg\nbody", 2)
-    assert result == ["bg", "body"]
+def test_markup_same_segment_same_label_twice() -> None:
+    """The same segment under the same label twice is not a conflict."""
+    assert parse_label_markup("|a:1-3|\n|a:3|", 5) == ["a", "a", "a", "", ""]
 
 
-def test_parse_labels_inner_spaces_preserved() -> None:
-    """' red car ,x' with count 2 → ['red car', 'x']."""
-    result = parse_labels(" red car ,x", 2)
-    assert result == ["red car", "x"]
+def test_markup_label_charset() -> None:
+    """Labels keep case and may carry digits and underscores."""
+    result = parse_label_markup("|Face:1| |left_eye:2| |x2:3|", 3)
+    assert result == ["Face", "left_eye", "x2"]
+
+
+def test_markup_spec_follows_filter_grammar() -> None:
+    """Segment lists use the filter grammar: reversed ranges, clamped
+    ranges, whitespace separators."""
+    assert parse_label_markup("|a: 5-2 |", 5) == ["", "a", "a", "a", "a"]
+    assert parse_label_markup("|a:1-9|", 3) == ["a", "a", "a"]
+    assert parse_label_markup("|a:1\n2|", 4) == ["a", "a", "", ""]
+
+
+def test_markup_out_of_range_and_invalid_skipped() -> None:
+    """Out-of-range indices, zero and invalid tokens are skipped like in
+    the filter."""
+    assert parse_label_markup("|a:1,9,zz,3|", 3) == ["a", "", "a"]
+    assert parse_label_markup("|a:0|", 3) == ["", "", ""]
+
+
+def test_markup_tag_fully_out_of_range_assigns_nothing() -> None:
+    """A tag whose indices all miss labels nothing (warning only)."""
+    assert parse_label_markup("|hand:7,8|", 5) == [""] * 5
+
+
+def test_markup_count_zero() -> None:
+    """No segments → empty label list, markup still validated."""
+    assert parse_label_markup("|a:1|", 0) == []
+    with pytest.raises(ValueError, match="Unclosed tag"):
+        parse_label_markup("|a:1", 0)
+
+
+def test_markup_overlap_collects_labels() -> None:
+    """A segment listed under two tags carries both labels, in tag
+    order."""
+    result = parse_label_markup("|scene:1-3|\n|hand:2,3|", 5)
+    assert result == ["scene", "scene,hand", "scene,hand", "", ""]
+
+
+def test_markup_multi_label_tag() -> None:
+    """'|scene,hand:2|' assigns both labels of the tag."""
+    assert parse_label_markup("|scene,hand:2|", 5) == [
+        "", "scene,hand", "", "", "",
+    ]
+
+
+def test_markup_multi_label_order_follows_tags() -> None:
+    """The label order of a segment follows the tag order."""
+    assert parse_label_markup("|hand:1| |scene:1|", 2) == ["hand,scene", ""]
+
+
+def test_markup_multi_label_deduplicates() -> None:
+    """A label assigned to a segment twice is stored once."""
+    assert parse_label_markup("|a,b:1| |a:1|", 1) == ["a,b"]
+
+
+def test_markup_unclosed_tag_raises() -> None:
+    """An unclosed tag is reported with its position."""
+    with pytest.raises(ValueError, match="Unclosed tag starting at position 6"):
+        parse_label_markup("|a:1| |b:2", 5)
+
+
+def test_markup_missing_separator_raises() -> None:
+    """A tag without ':' between label and segments is reported."""
+    with pytest.raises(ValueError) as info:
+        parse_label_markup("|a 1|", 5)
+    message = str(info.value)
+    assert "no ':' between label and segments" in message
+    assert "position 0" in message
+
+
+def test_markup_invalid_label_raises() -> None:
+    """Labels may only contain letters, digits and underscores."""
+    for markup in ("|red car:1|", "|face-hand:1|", "|face.body:1|"):
+        with pytest.raises(ValueError, match="labels may only contain"):
+            parse_label_markup(markup, 5)
+
+
+def test_markup_empty_label_raises() -> None:
+    """An empty label — '|:1|' or a hole in a label list — is
+    reported."""
+    with pytest.raises(ValueError, match="Empty label"):
+        parse_label_markup("|:1|", 5)
+    with pytest.raises(ValueError, match="Empty label"):
+        parse_label_markup("|a,,b:1|", 5)
+
+
+def test_markup_empty_segment_list_raises() -> None:
+    """A tag without a segment list is reported."""
+    with pytest.raises(ValueError, match="lists no segments"):
+        parse_label_markup("|a:|", 5)
+    with pytest.raises(ValueError, match="position 7"):
+        parse_label_markup("|a: 1| |b:  |", 5)
+
+
+def test_markup_text_outside_tags_raises() -> None:
+    """Stray text between tags is reported with its position."""
+    with pytest.raises(ValueError, match="Text outside tags at position 6"):
+        parse_label_markup("|a:1| face |b:2|", 5)
+
+
+def test_markup_positional_list_is_now_an_error() -> None:
+    """The former comma-separated positional list is text outside
+    tags; the message points at the tag syntax."""
+    with pytest.raises(ValueError) as info:
+        parse_label_markup("bg,body,body,bg,body,hand", 6)
+    message = str(info.value)
+    assert "Text outside tags at position 0" in message
+    assert "|label: 1-3, 5|" in message
+
+
+def test_markup_end_to_end_with_filter_and_split() -> None:
+    """Markup → quoted-label filter → label split, as the node runs it."""
+    segs = _fake_segs(labels=["face"] * 6)
+    labels = parse_label_markup("|bg:1,4| |body:2,3,5| |hand:6|", 6)
+    assert labels == ["bg", "body", "body", "bg", "body", "hand"]
+    filtered, remaining = split_segs(
+        ((72, 96), assign_seg_labels(segs[1], labels)),
+        parse_index_filter("'body', 'hand'", 6, labels),
+    )
+    assert [seg.label for seg in filtered[1]] == ["body", "body", "body", "hand"]
+    assert [seg.label for seg in remaining[1]] == ["bg", "bg"]
+
+
+# ======================================================================
+# split_seg_labels tests                                                  #
+# ======================================================================
+
+
+def test_split_seg_labels_single() -> None:
+    """A plain label is one label."""
+    assert split_seg_labels("face") == ("face",)
+
+
+def test_split_seg_labels_joined() -> None:
+    """Labels of a multi-label segment come back in written order."""
+    assert split_seg_labels("scene,hand") == ("scene", "hand")
+    assert split_seg_labels(f"scene{SEG_LABEL_SEPARATOR} hand") == (
+        "scene",
+        "hand",
+    )
+
+
+def test_split_seg_labels_empty() -> None:
+    """An unlabeled segment has no labels."""
+    assert split_seg_labels("") == ()
+    assert split_seg_labels(" , ") == ()
+
+
+# ======================================================================
+# next_run_folder tests                                                  #
+# ======================================================================
+
+
+def test_run_folder_starts_at_one() -> None:
+    """An empty base folder → the first run folder."""
+    assert next_run_folder([]) == "segs_labels_00001"
+    assert len("00001") == RUN_FOLDER_WIDTH
+
+
+def test_run_folder_is_one_past_the_highest() -> None:
+    """The new folder follows the highest existing one."""
+    existing = ["segs_labels_00001", "segs_labels_00002", "segs_labels_00003"]
+    assert next_run_folder(existing) == "segs_labels_00004"
+
+
+def test_run_folder_ignores_gaps() -> None:
+    """Missing lower numbers do not matter."""
+    existing = ["segs_labels_00007", "segs_labels_00042"]
+    assert next_run_folder(existing) == "segs_labels_00043"
+
+
+def test_run_folder_numbers_not_sorted_as_text() -> None:
+    """9 < 10 numerically, although '9' sorts after '10' as text."""
+    existing = ["segs_labels_00009", "segs_labels_00010"]
+    assert next_run_folder(existing) == "segs_labels_00011"
+
+
+def test_run_folder_grows_past_the_padded_width() -> None:
+    assert next_run_folder(["segs_labels_99999"]) == "segs_labels_100000"
+
+
+def test_run_folder_ignores_foreign_entries() -> None:
+    """Entries that are not numbered run folders never count."""
+    existing = [
+        "segs_labels",
+        "segs_labels_abc",
+        "segs_labels_",
+        "segs_labels_00042_backup",
+        "other_00042",
+        "tmp_segs_labels_00478.png",
+    ]
+    assert next_run_folder(existing) == "segs_labels_00001"
 
 
 # ======================================================================
