@@ -57,7 +57,9 @@ class PromptAnnotateNode:
     outside tags is the unmarked common part. The node outputs the
     annotations object, the tag-free prompt, and the original raw text,
     so the same text drives both the base generation and the per-region
-    passes.
+    passes.  In the tag-free prompt two tags that touch — nothing but
+    whitespace between them — are separated by a comma, so they do not
+    read as one phrase once the markup is gone.
     '''
 
     CATEGORY = "Lukutar/Prompt"

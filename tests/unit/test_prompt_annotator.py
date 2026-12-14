@@ -2,8 +2,8 @@
 File:   test_prompt_annotator.py
 Brief:  Unit tests for the inline prompt annotation markup engine.
 Author: Mistress-Lukutar
-Date:   2026-11-11
-Version: v0.7.2
+Date:   2026-12-14
+Version: v0.9.0
 '''
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from comfyui_lukutar_nodes.core.prompt_annotator import (
     edit_segment,
     labels_text,
     parse_annotated_prompt,
+    prompt_for_labels,
     segment_text,
     to_impact_wildcard,
     to_markup,
@@ -102,6 +103,56 @@ def test_whitespace_only_inner_is_empty_tag() -> None:
     assert annotated.clean == "a b"
 
 
+# ======================================================================
+# Groups that meet with no separator                                     #
+# ======================================================================
+
+
+@pytest.mark.parametrize("gap", [" ", "", "\n", "   ", "\t\n "])
+def test_adjacent_groups_get_a_comma_between_them(gap: str) -> None:
+    """Two tags with nothing but whitespace between them are two tags
+    of the prompt, not one phrase once the markup is gone."""
+    annotated = parse_annotated_prompt(f"|face:blue eyes|{gap}|hand:gloves|")
+    assert annotated.clean == "blue eyes, gloves"
+    for span in annotated.spans:
+        assert annotated.clean[span.start : span.end] == span.text
+
+
+def test_adjacent_groups_keep_the_separators_already_there() -> None:
+    assert parse_annotated_prompt("|face:x|, |hand:y|").clean == "x, y"
+    assert parse_annotated_prompt("|face:x| and |hand:y|").clean == "x and y"
+    assert parse_annotated_prompt("|face:x|; |hand:y|").clean == "x; y"
+
+
+def test_adjacent_groups_with_their_own_separator_get_a_space() -> None:
+    assert parse_annotated_prompt("|face:x,| |hand:y|").clean == "x, y"
+    assert parse_annotated_prompt("|face:x| |hand:, y|").clean == "x , y"
+
+
+def test_group_and_plain_text_keep_what_was_typed() -> None:
+    """Only a group-to-group gap changes; whether a comma separates a
+    group from the unmarked text is the author's to write."""
+    annotated = parse_annotated_prompt("quality |face:x| |hand:y| outdoors")
+    assert annotated.clean == "quality x, y outdoors"
+
+
+def test_dropped_group_leaves_its_neighbours_comma_separated() -> None:
+    annotated = parse_annotated_prompt("|face:x| |hand:y| |face:z|")
+    assert prompt_for_labels(annotated, ["face"]) == "x, z"
+    assert prompt_for_labels(annotated, ["hand"]) == "y"
+    assert parse_annotated_prompt("|face:x| |hand:  | |face:z|").clean == "x, z"
+
+
+def test_comma_between_groups_survives_the_markup_round_trip() -> None:
+    raw = "|face:x| |hand:y|"
+    annotated = parse_annotated_prompt(raw)
+    markup = to_markup(annotated)
+    assert markup == "|face: x|, |hand: y|"
+    assert parse_annotated_prompt(markup).clean == "x, y"
+    # The raw output stays exactly what was typed.
+    assert annotated.raw == raw == annotation_string(annotated, "raw")
+
+
 def test_unclosed_tag_raises_with_position() -> None:
     with pytest.raises(PromptAnnotateError, match="position 3"):
         parse_annotated_prompt("a, |face:blue eyes")
@@ -178,6 +229,83 @@ def test_segment_text_unknown_label_raises() -> None:
     annotated = parse_annotated_prompt(_EXAMPLE)
     with pytest.raises(ValueError, match="available labels"):
         segment_text(annotated, "paws")
+
+
+# ======================================================================
+# prompt_for_labels (core/prompt_annotator.py)                          #
+# ======================================================================
+
+
+def test_prompt_for_one_label_keeps_unmarked_text() -> None:
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    assert prompt_for_labels(annotated, ["face"]) == (
+        "masterpiece, blue eyes, smirk"
+    )
+
+
+def test_prompt_for_several_labels_joins_their_parts() -> None:
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    assert prompt_for_labels(annotated, ["body", "hair"]) == (
+        "masterpiece, 1girl, thin, red hair, stands"
+    )
+    # The label order does not matter: the parts keep prompt order.
+    assert prompt_for_labels(annotated, ["hair", "body"]) == (
+        "masterpiece, 1girl, thin, red hair, stands"
+    )
+
+
+def test_prompt_for_labels_keeps_prompt_order_of_unmarked_text() -> None:
+    """Unlabelled text always stays, at its place in the prompt."""
+    annotated = parse_annotated_prompt("A, |face: F|, B, |hand: H|, C")
+    assert prompt_for_labels(annotated, ["face"]) == "A, F, B, C"
+    assert prompt_for_labels(annotated, ["hand"]) == "A, B, H, C"
+    assert prompt_for_labels(annotated, ["hand", "face"]) == "A, F, B, H, C"
+
+
+def test_prompt_for_labels_all_labels_is_the_clean_prompt() -> None:
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    all_labels = [label for label in annotated.labels if label != DEFAULT_LABEL]
+    assert prompt_for_labels(annotated, all_labels) == _EXAMPLE_CLEAN
+
+
+def test_prompt_for_the_all_label_is_the_whole_prompt() -> None:
+    """`all` on a segment asks for everything, every group included —
+    with or without other labels, with or without unmarked text."""
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    assert prompt_for_labels(annotated, [DEFAULT_LABEL]) == _EXAMPLE_CLEAN
+    assert prompt_for_labels(annotated, ["all", "face"]) == _EXAMPLE_CLEAN
+    bare = parse_annotated_prompt("|face:x| |hand:y|")
+    assert prompt_for_labels(bare, ["all"]) == "x, y"
+    assert prompt_for_labels(bare, ["nose"]) == ""
+
+
+def test_prompt_for_unknown_label_is_the_unmarked_text() -> None:
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    assert prompt_for_labels(annotated, ["nose"]) == "masterpiece"
+
+
+def test_prompt_for_labels_without_unmarked_text() -> None:
+    annotated = parse_annotated_prompt("|face: F|, |hand: H|")
+    assert prompt_for_labels(annotated, ["hand"]) == "H"
+    assert prompt_for_labels(annotated, ["nose"]) == ""
+
+
+def test_prompt_for_labels_ignores_empty_labels() -> None:
+    annotated = parse_annotated_prompt(_EXAMPLE)
+    assert prompt_for_labels(annotated, ["", " "]) == "masterpiece"
+    assert prompt_for_labels(annotated, []) == "masterpiece"
+
+
+def test_prompt_for_labels_shared_span_survives_with_one_label() -> None:
+    """A span carrying several labels stays as long as one is kept."""
+    annotated = parse_annotated_prompt("|body,hair:red hair|, |face:eyes|")
+    assert prompt_for_labels(annotated, ["hair"]) == "red hair"
+    assert prompt_for_labels(annotated, ["face"]) == "eyes"
+
+
+def test_prompt_for_labels_repeated_label_keeps_prompt_order() -> None:
+    annotated = parse_annotated_prompt("|face:eyes|, x, |face:mouth|, y")
+    assert prompt_for_labels(annotated, ["face"]) == "eyes, x, mouth, y"
 
 
 def test_labels_text_variants() -> None:

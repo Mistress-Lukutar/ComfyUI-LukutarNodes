@@ -2,14 +2,15 @@
 File:   prompt_annotator.py
 Brief:  Inline label-markup parser for region-wise prompt annotation.
 Author: Mistress-Lukutar
-Date:   2026-08-28
-Version: v0.7.1
+Date:   2026-12-14
+Version: v0.9.0
 '''
 
 from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,8 @@ class AnnotatedPrompt:
 
     Attributes:
         raw: Original text including the tag markup.
-        clean: Prompt with all tag markup removed, ready for CLIP.
+        clean: Prompt with all tag markup removed, ready for CLIP;
+            tags that touch are comma-separated in it.
         spans: Tagged spans ordered by their position in `clean`.
     '''
 
@@ -238,7 +240,11 @@ def _assemble(raw: str, tokens: list[_Plain | _Tag]) -> AnnotatedPrompt:
     become adjacent across a dropped tag are merged with normalized
     comma spacing, and separator runs at the prompt edges are stripped —
     but only inside plain runs, never inside span text, so every span's
-    offsets always slice its exact text out of the clean prompt.
+    offsets always slice its exact text out of the clean prompt.  Two
+    spans with nothing but whitespace between them are two tags of the
+    prompt: that gap becomes ``", "`` (one space when either text
+    already brings its own separator), so the tags do not merge into
+    one phrase once the markup is gone.
 
     Args:
         raw: Original annotated text, kept on the result.
@@ -265,6 +271,15 @@ def _assemble(raw: str, tokens: list[_Plain | _Tag]) -> AnnotatedPrompt:
         else:
             fragments.append((False, token.text, ()))
         merge_pending = False
+
+    for index in range(1, len(fragments) - 1):
+        before, gap, after = fragments[index - 1 : index + 2]
+        if not (before[0] and after[0]) or gap[0] or gap[1].strip():
+            continue
+        # Span texts are stripped, so only a comma or semicolon can sit
+        # at their edges.
+        own_separator = before[1][-1] in _SEPARATORS or after[1][0] in _SEPARATORS
+        fragments[index] = (False, " " if own_separator else LABEL_LIST_SEPARATOR, ())
 
     if fragments and not fragments[0][0]:
         fragments[0] = (
@@ -306,8 +321,9 @@ def parse_annotated_prompt(text: str) -> AnnotatedPrompt:
     The markup is flat, non-nested: ``|label1,label2: text|`` marks
     `text` as belonging to `label1` and `label2`. Text outside tags is
     the unmarked remainder, implicitly labelled `all`. Tags are removed
-    from the clean prompt; repeated labels are the way to express
-    interleaved regions, so nesting is not supported.
+    from the clean prompt; two tags with nothing but whitespace between
+    them come out comma-separated there; repeated labels are the way to
+    express interleaved regions, so nesting is not supported.
 
     Args:
         text: Raw prompt with tag markup (may be empty).
@@ -380,6 +396,44 @@ def segment_text(
         parts.append(segments[DEFAULT_LABEL])
     parts.append(segments[label])
     return ", ".join(parts)
+
+
+def prompt_for_labels(
+    annotated: AnnotatedPrompt, labels: Iterable[str]
+) -> str:
+    '''Compose the prompt of a segment carrying `labels`, in prompt order.
+
+    A label set that carries `all` (`DEFAULT_LABEL`) takes the whole
+    prompt — every span and the unmarked text, as `clean` renders it.
+    Otherwise, keeps every span that carries at least one of `labels`
+    and all the unmarked text; the other spans are dropped. The
+    surviving parts keep their places in the original prompt — an
+    unmarked run between two kept spans stays between them — and the
+    separators left behind by the dropped spans are tidied the way
+    empty tags are. A multi-label span (`|body,hair: red hair|`)
+    survives as long as one of its labels is kept.
+
+    Args:
+        annotated: Parsed prompt from `parse_annotated_prompt`.
+        labels: Labels of the segment; empty strings are ignored.
+
+    Returns:
+        The composed prompt text: only the unmarked content when no
+        label matches, empty when the prompt has no unmarked content
+        either.
+    '''
+    wanted = {label for label in labels if label}
+    if DEFAULT_LABEL in wanted:
+        return annotated.clean
+    drop = tuple(
+        label
+        for label in annotated.segments_by_label()
+        if label != DEFAULT_LABEL and label not in wanted
+    )
+    if not drop:
+        return annotated.clean
+    kept = _drop_labels(_structure_tokens(annotated), drop)
+    return parse_annotated_prompt(_tokens_to_markup(kept)).clean
 
 
 def labels_text(
